@@ -1,28 +1,142 @@
-# Alcovia assistant tool API
+# Alcovia Assistant Tool API
 
-FastAPI implementation of the eight backend tools for the Alcovia take-home. Python 3.11+, FastAPI, Pydantic, pytest.
+A Python backend service that exposes authorization-checked tools for an assistant serving Alcovia students, parents, and coaches. It reads the supplied JSON datasets, returns role-appropriate information, and supports limited actions without sending external notifications.
 
-## Run
+## Contents
 
-`python -m pip install -r requirements.txt`
-`python -m uvicorn app.main:app --reload`
+- [Features](#features)
+- [Technology](#technology)
+- [Project structure](#project-structure)
+- [Setup and run](#setup-and-run)
+- [API](#api)
+- [Authorization and privacy](#authorization-and-privacy)
+- [Persistence and business rules](#persistence-and-business-rules)
+- [Tests](#tests)
+- [Limitations and decisions](#limitations-and-decisions)
 
-Run tests: `python -m pytest -q`
+## Features
 
-## Endpoints
+- Eight assistant tools for student lookup, roadmaps, sessions, progress, FAQs, rescheduling, coach escalation, and feedback.
+- Role-based access for teens, parents, and coaches, enforced by the API.
+- Family-safe session responses; private internal session notes are not returned.
+- Session rescheduling and internal actions recorded locally for later requests.
+- `GET /tools` publishes tool descriptions and argument schemas; `POST /reset` restores fixture-backed state.
 
-All tool calls use `POST /tools/{tool_name}` with `{ "caller_id": "...", "role": "teen|parent|coach", "args": {} }`. Responses use `{ok,data}` or `{ok:false,error:{code,message}}`.
+## Technology
 
-Tools: `list_students`, `get_roadmap`, `list_sessions`, `get_progress`, `search_faqs`, `reschedule_session`, `escalate_to_coach`, `log_feedback`. `GET /tools` returns tool schemas; `POST /reset` restores original in-memory fixtures and clears runtime state/action records.
+- Python 3.11+
+- FastAPI and Uvicorn
+- Pydantic request validation
+- Pytest and FastAPI `TestClient`
+- Python standard library for JSON files, date/time handling, atomic file replacement, and timezone support
 
-## Data and decisions
+Dependency versions are declared in `requirements.txt`.
 
-`meta.json` provides the sole business clock (2026-12-21 10:00 IST). IDs are trimmed and case-insensitive; timestamps normalize naive values as Asia/Kolkata and aware values by offset. Progress supports ISO and day/month/year dates, skips malformed entries and uses inclusive bounds. Original fixtures are read only; successful session changes are atomically stored in `runtime/state.json`; actions append to `runtime/actions_log.jsonl`.
+## Project structure
 
-The FAQ has conflicting reschedule policies: F002 (24 hours and 2 per month) and later F017 (12 hours and 3 per month). Neither includes an explicit supersession notice. We enforce the stricter policy (24 hours, 2 per calendar month) as a fail-safe until the product owner clarifies; this prevents accepting a move disallowed by either entry. Month counting uses the requested new session month.
+```text
+.
+├── app/
+│   └── main.py              # API routes, authorization, business rules, persistence
+├── data/                    # Assignment JSON fixtures (read-only at runtime)
+├── tests/
+│   └── test_api.py          # API, sample-call, security, persistence, reset tests
+├── runtime/                 # Generated session state and action log (git-ignored)
+├── ASSIGNMENT.md            # Original assignment brief
+├── requirements.txt         # Python dependencies
+├── README.md
+└── .gitignore
+```
 
-Authorization is centralized by role and checked on every student/session operation. Parent access requires the student to be in the parent's links and the reverse relationship to agree; coach access checks both assignment and student's coach ID. Teen access is self-only. Session responses expose family summaries only, never internal notes. Internal FAQs are coach-only. Actions create records without sending notifications.
+## Setup and run
 
-## Coverage and limitations
+Prerequisites: Python 3.11 or newer and pip.
 
-The test suite exercises each tool family, role checks, session privacy, action persistence, reset, tool discovery, and fixture integrity. Runtime JSON persistence is intended for this single-process exercise; concurrent multi-process writers are outside scope. FAQ matching is lexical and returns no result when no terms overlap.
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload
+```
+
+The service runs locally at `http://127.0.0.1:8000`. Interactive OpenAPI documentation is available at `/docs` through FastAPI.
+
+## API
+
+Tool requests use this envelope:
+
+```json
+{
+  "caller_id": "P001",
+  "role": "parent",
+  "args": {}
+}
+```
+
+Successful calls return `{ "ok": true, "data": ... }`. Application-level failures return `{ "ok": false, "error": { "code": "...", "message": "..." } }`. The application uses `forbidden`, `not_found`, and `invalid_request` for its current authorization, lookup, and argument errors. Invalid request bodies rejected by Pydantic/FastAPI use FastAPI's standard validation response.
+
+| Endpoint | Arguments in `args` | Purpose |
+|---|---|---|
+| `POST /tools/list_students` | Optional `name` | List only students accessible to the caller; filter by name substring. |
+| `POST /tools/get_roadmap` | `student_id` | Return the student's roadmap and milestones. |
+| `POST /tools/list_sessions` | `student_id`; optional `status`: `upcoming` or `past` | List sessions chronologically. If omitted, include both. |
+| `POST /tools/get_progress` | `student_id`; optional inclusive `from` and `to` dates (`YYYY-MM-DD`) | Return progress entries within the date range. |
+| `POST /tools/search_faqs` | `query` | Search FAQ questions and answers; internal FAQs are coach-only. |
+| `POST /tools/reschedule_session` | `session_id`, `new_datetime` (ISO datetime) | Reschedule an accessible scheduled session when business rules permit. |
+| `POST /tools/escalate_to_coach` | `student_id`, `reason`, `summary` | Create an internal task for the assigned coach. |
+| `POST /tools/log_feedback` | `student_id`, `text` | Record feedback for an accessible student. |
+
+A sample successful response, matching the supplied student-list example:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "students": [
+      {
+        "student_id": "ST001",
+        "name": "Ishaan Verma",
+        "grade": 8,
+        "coach_id": "C01",
+        "status": "active"
+      }
+    ]
+  }
+}
+```
+
+`GET /tools` returns the eight tool names, model-oriented descriptions, and JSON schemas under `parameters`. `POST /reset` returns `{ "ok": true, "data": { "reset": true } }`, removes persisted session changes, and clears the action log.
+
+## Authorization and privacy
+
+- **Teen:** may access only their own student record.
+- **Parent:** must be linked to the student in both the parent and student fixture records.
+- **Coach:** the student must appear in the coach's assigned student list, and the student's coach ID must match the caller.
+
+The caller identity and role are resolved from the fixture data on each call. Supplying or changing a `student_id` does not grant access. Session results contain `summary_for_family` as `summary` and never expose `internal_note`. Internal FAQ records are returned only to coach callers. Escalations and feedback are stored without sending notifications.
+
+## Persistence and business rules
+
+The current business time comes from `data/meta.json` (`2026-12-21T10:00:00+05:30`); the system clock is not used for session decisions. IDs are compared after trimming and case normalization. Naive session timestamps are interpreted in `Asia/Kolkata`; timestamps with offsets retain their represented instant. Progress dates accept ISO dates and `DD/MM/YYYY`; malformed entries are skipped.
+
+Successful reschedules update `runtime/state.json` using atomic replacement, so later requests and a service restart see the changed session. Successful actions append JSON records to `runtime/actions_log.jsonl`. Both runtime files are excluded from Git. Reset reloads original fixture data and clears these runtime changes and records without editing the fixtures.
+
+The FAQs conflict: F002 requires 24 hours' notice and allows two reschedules per student per month; later F017 says 12 hours and three per month, without stating that it replaces F002. The implementation takes the stricter F002 limits as a fail-safe. Notice is measured between the current time in `meta.json` and the original session start; the requested replacement time must also be in the future. Only scheduled sessions can be moved. Monthly usage is counted against the month of the requested new date.
+
+## Tests
+
+Run the suite from the project root:
+
+```powershell
+python -m pytest -v
+python -m pytest -q
+```
+
+The current suite has **9 tests** and was verified with both commands: **9 passed, 0 failed**. It covers the supplied sample calls, authorization boundaries, session privacy, rescheduling constraints, persistence across module reload, reset, tool discovery, and fixture integrity.
+
+## Limitations and decisions
+
+- The FAQ rescheduling conflict remains unresolved in the source data; the conservative F002 interpretation is documented above.
+- Persistence uses local JSON files and is designed for this single-process assignment service; it does not coordinate concurrent writers across multiple worker processes.
+- FAQ search is lexical token overlap, not semantic search. Queries without matching terms return no results.
+- Synthetic contact details included in assignment fixtures remain as supplied; the service does not return them from tool responses.
